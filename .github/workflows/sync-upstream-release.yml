@@ -4,7 +4,7 @@ name: Sync upstream release -> ARM64 build
 # fork has no arm64-<tag> build yet, compiles one via build-windows-arm64.yml.
 on:
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 permissions:
