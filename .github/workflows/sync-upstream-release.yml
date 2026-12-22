@@ -1,0 +1,50 @@
+name: Sync upstream release -> ARM64 build
+
+# Checks Notsfsssf/pixez-flutter for the latest stable release and, if this
+# fork has no arm64-<tag> build yet, compiles one via build-windows-arm64.yml.
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  check:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      need: ${{ steps.pick.outputs.need }}
+    steps:
+      - name: Find latest upstream stable release not yet built
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq '.tag_name')
+          echo "upstream latest: $tag"
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "need=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if gh release view "arm64-$tag" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "arm64-$tag already exists, nothing to do"
+            echo "need=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "need=true tag=$tag"
+            echo "need=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ needs.check.outputs.tag }}
+    needs: check
+    if: needs.check.outputs.need == 'true'
+    uses: ./.github/workflows/build-windows-arm64.yml
+    with:
+      tag: ${{ needs.check.outputs.tag }}
+    permissions:
+      contents: write
