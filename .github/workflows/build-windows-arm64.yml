@@ -1,0 +1,247 @@
+name: Build Windows ARM64
+
+# Reusable: builds a native Windows-ARM64 PixEz from an upstream release tag.
+# Called by sync-upstream-release.yml, or run manually.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Upstream Notsfsssf/pixez-flutter release tag (e.g. 0.9.115)"
+        required: true
+        type: string
+      flutter_version:
+        description: "Flutter version (empty = read from upstream mise.toml)"
+        required: false
+        default: ""
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag"
+        required: true
+        type: string
+      flutter_version:
+        description: "Flutter version (empty = read mise.toml)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: Notsfsssf/pixez-flutter
+
+jobs:
+  build:
+    name: Build Windows ARM64
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout upstream source at tag
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          path: src
+
+      - name: Resolve Flutter version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = '${{ inputs.flutter_version }}'.Trim()
+          if (-not $v) {
+            $mise = Join-Path 'src' 'mise.toml'
+            if (Test-Path $mise) {
+              $line = Select-String -Path $mise -Pattern '^\s*flutter\s*=\s*"([^"]+)"' | Select-Object -First 1
+              if ($line) { $v = $line.Matches[0].Groups[1].Value }
+            }
+          }
+          if (-not $v) { throw "could not resolve flutter version" }
+          Write-Host "flutter version = $v"
+          "flutter=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Flutter SDK (arch-neutral zip)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.ver.outputs.flutter }}'
+          $manifestUrl = 'https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json'
+          $manifest = Invoke-RestMethod -Uri $manifestUrl
+          $release = $manifest.releases |
+            Where-Object { $_.version -eq $version -and $_.channel -eq 'stable' } |
+            Select-Object -First 1
+          if (-not $release) {
+            $available = ($manifest.releases | Where-Object { $_.channel -eq 'stable' } |
+                          Select-Object -First 10 -ExpandProperty version) -join ', '
+            throw "flutter $version not found in stable Windows manifest. Recent: $available"
+          }
+          $flutterRoot = 'C:\flutter'
+          if (Test-Path $flutterRoot) { Remove-Item $flutterRoot -Recurse -Force }
+          $url = "$($manifest.base_url)/$($release.archive)"
+          $zip = Join-Path $env:RUNNER_TEMP 'flutter-sdk.zip'
+          Write-Host "downloading $url"
+          & curl.exe -fL --connect-timeout 20 --retry 5 --retry-all-errors -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "flutter SDK download failed" }
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($release.sha256 -and $got -ne $release.sha256.ToLower()) { throw "flutter SDK checksum mismatch" }
+          New-Item -ItemType Directory -Force -Path $flutterRoot | Out-Null
+          & 7z x -y "-o$flutterRoot" $zip | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed" }
+          Remove-Item $zip -Force
+          if (Test-Path "$flutterRoot\flutter\bin\flutter.bat") {
+            Get-ChildItem "$flutterRoot\flutter" -Force | Move-Item -Destination $flutterRoot -Force
+            Remove-Item "$flutterRoot\flutter" -Recurse -Force
+          }
+          if (-not (Test-Path "$flutterRoot\bin\flutter.bat")) { throw "flutter SDK layout unexpected" }
+          "FLUTTER_ROOT=$flutterRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$flutterRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Switch Dart SDK to native arm64
+        shell: pwsh
+        run: |
+          $stamp = "$env:FLUTTER_ROOT\bin\cache\engine-dart-sdk.stamp"
+          if (Test-Path $stamp) { Remove-Item $stamp -Force }
+          $env:FLUTTER_HOST_ARCH = "arm64"
+          "FLUTTER_HOST_ARCH=arm64" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          flutter --version
+          dart --version
+
+      - name: Verify native ARM64 toolchain
+        shell: pwsh
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw "runner is not ARM64: $env:PROCESSOR_ARCHITECTURE" }
+          $dartExe = "$env:FLUTTER_ROOT\bin\cache\dart-sdk\bin\dart.exe"
+          if (-not (Test-Path $dartExe)) { throw "dart.exe not found" }
+          $fs = [System.IO.File]::OpenRead($dartExe)
+          try {
+            $br = New-Object System.IO.BinaryReader $fs
+            $fs.Position = 0x3C; $peOffset = $br.ReadInt32()
+            $fs.Position = $peOffset; $sig = $br.ReadUInt32()
+            if ($sig -ne 0x00004550) { throw "dart.exe is not PE" }
+            $machine = $br.ReadUInt16()
+          } finally { $fs.Close() }
+          Write-Host "dart.exe PE Machine = 0x$('{0:X}' -f $machine)"
+          if ($machine -ne 0xAA64) { throw "dart.exe is not native ARM64 - SDK fell back to x64" }
+          flutter doctor -v
+
+      - name: Install Rust (native arm64) + target
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:RUNNER_TEMP 'rustup-init.exe'
+          & curl.exe -fL --retry 5 --retry-all-errors -o $exe 'https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe'
+          if ($LASTEXITCODE -ne 0) { throw "rustup-init download failed" }
+          & $exe -y --default-toolchain stable --profile minimal --default-host aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "rustup install failed" }
+          $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+          $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:Path = "$cargoBin;$env:Path"
+          rustup target add aarch64-pc-windows-msvc
+          rustc -V; cargo -V
+
+      - name: Enter MSVC ARM64 developer environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere not found" }
+          $vsPath = & $vswhere -latest -products * -property installationPath
+          if (-not $vsPath) { throw "no Visual Studio installation found" }
+          Write-Host "VS: $vsPath"
+          $devcmd = Join-Path $vsPath 'Common7\Tools\VsDevCmd.bat'
+          if (-not (Test-Path $devcmd)) { throw "VsDevCmd.bat not found" }
+          $out = cmd /c "`"$devcmd`" -arch=arm64 -host_arch=arm64 >nul 2>&1 && set"
+          foreach ($line in $out) {
+            if ($line -match '^([^=]+)=(.*)$') {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+          Write-Host "cl: $((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)"
+          Write-Host "cmake: $((Get-Command cmake -ErrorAction SilentlyContinue).Source)"
+          Write-Host "ninja: $((Get-Command ninja -ErrorAction SilentlyContinue).Source)"
+
+      - name: flutter pub get
+        shell: pwsh
+        working-directory: src
+        run: |
+          flutter pub get --no-example --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pub get failed" }
+
+      - name: build_runner (rhttp)
+        shell: pwsh
+        working-directory: src/plugins/rhttp/rhttp
+        run: |
+          dart run build_runner build --delete-conflicting-outputs
+          if ($LASTEXITCODE -ne 0) { throw "rhttp build_runner failed" }
+
+      - name: build_runner (PixEz)
+        shell: pwsh
+        working-directory: src
+        run: |
+          dart run build_runner build --delete-conflicting-outputs
+          if ($LASTEXITCODE -ne 0) { throw "pixez build_runner failed" }
+
+      - name: Build Windows ARM64 release
+        shell: pwsh
+        working-directory: src
+        run: |
+          $ver = '${{ inputs.tag }}'.TrimStart('v')
+          Write-Host "build-name=$ver build-number=0"
+          flutter build windows --release --no-pub --build-name=$ver --build-number=0
+          if ($LASTEXITCODE -ne 0) { throw "flutter build windows failed" }
+
+      - name: Verify every produced exe/dll is native ARM64
+        shell: pwsh
+        run: |
+          $bundle = Get-ChildItem -Path 'src/build/windows' -Recurse -Directory -Filter 'Release' -ErrorAction SilentlyContinue |
+                    Where-Object { Test-Path (Join-Path $_.FullName 'pixez.exe') } |
+                    Select-Object -First 1
+          if (-not $bundle) { throw "could not locate Release bundle" }
+          Write-Host "bundle: $($bundle.FullName)"
+          $names = @{ 0x8664 = 'x64'; 0xAA64 = 'ARM64'; 0x14c = 'x86'; 0x1c4 = 'ARM' }
+          $bad = @()
+          $files = Get-ChildItem -Path $bundle.FullName -Recurse -Include *.exe,*.dll
+          foreach ($f in $files) {
+            $fs = [System.IO.File]::OpenRead($f.FullName)
+            try {
+              $br = New-Object System.IO.BinaryReader $fs
+              $fs.Position = 0x3C; $peOffset = $br.ReadInt32()
+              $fs.Position = $peOffset; $sig = $br.ReadUInt32()
+              if ($sig -ne 0x00004550) { $bad += "$($f.Name): not PE"; continue }
+              $machine = $br.ReadUInt16()
+            } finally { $fs.Close() }
+            $arch = $names[[int]$machine]
+            if ($machine -ne 0xAA64) { $bad += "$($f.Name): 0x$('{0:X}' -f $machine) ($arch)" }
+          }
+          Write-Host "checked $($files.Count) binaries"
+          if ($bad.Count -gt 0) {
+            $bad | ForEach-Object { Write-Host "NON-ARM64: $_" }
+            throw "non-ARM64 binaries present - refusing to ship"
+          }
+          Write-Host "OK: all binaries native ARM64" -ForegroundColor Green
+          "BUNDLE=$($bundle.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $ver = '${{ inputs.tag }}'.TrimStart('v')
+          $dest = "pixez-windows-arm64-$ver.zip"
+          Compress-Archive -Path "$env:BUNDLE\*" -DestinationPath $dest -Force
+          Get-Item $dest | Select-Object Name, Length
+          Write-Host "sha256: $((Get-FileHash $dest -Algorithm SHA256).Hash.ToLower())"
+
+      - name: Publish release to fork
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: arm64-${{ inputs.tag }}
+          name: PixEz ${{ inputs.tag }} (Windows ARM64 native)
+          body: |
+            Native Windows ARM64 build of PixEz ${{ inputs.tag }}, auto-compiled on a
+            real windows-11-arm runner from upstream source.
+
+            - Flutter engine + Dart SDK: native ARM64 (GPU/hardware rendering via the ARM64 engine)
+            - All bundled exe/dll verified as PE Machine 0xAA64
+            - Portable: unzip and run pixez.exe
+          files: pixez-windows-arm64-*.zip
