@@ -45,6 +45,24 @@ jobs:
           fetch-depth: 0
           path: src
 
+      - name: Patch runner - disable Impeller (use Skia/ANGLE GL on ARM64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $f = 'src/windows/runner/main.cpp'
+          $c = Get-Content $f -Raw
+          if ($c -match 'set_impeller_switch') {
+            Write-Host 'already patched'
+          } else {
+            $needle = 'flutter::DartProject project(L"data");'
+            if (-not $c.Contains($needle)) { throw 'main.cpp patch anchor not found' }
+            $ins = $needle + "`n  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);"
+            $c = $c.Replace($needle, $ins)
+            Set-Content -Path $f -Value $c -NoNewline -Encoding utf8
+            Write-Host 'patched: Impeller disabled'
+          }
+          Select-String -Path $f -Pattern 'set_impeller_switch'
+
       - name: Resolve Flutter version
         id: ver
         shell: pwsh
