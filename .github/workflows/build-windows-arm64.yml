@@ -1,6 +1,8 @@
 name: Build Windows ARM64
 
 # Reusable: builds a native Windows-ARM64 PixEz from an upstream release tag.
+# The built engine is patched to ANGLE's DirectComposition present path so the UI
+# actually renders on the Adreno 740 WDDM driver (see patch-angle-dcomp.mjs).
 # Called by sync-upstream-release.yml, or run manually.
 on:
   workflow_call:
@@ -45,23 +47,14 @@ jobs:
           fetch-depth: 0
           path: src
 
-      - name: Patch runner - disable Impeller (use Skia/ANGLE GL on ARM64)
+      - name: Fetch the ANGLE DirectComposition patch script
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $f = 'src/windows/runner/main.cpp'
-          $c = Get-Content $f -Raw
-          if ($c -match 'set_impeller_switch') {
-            Write-Host 'already patched'
-          } else {
-            $needle = 'flutter::DartProject project(L"data");'
-            if (-not $c.Contains($needle)) { throw 'main.cpp patch anchor not found' }
-            $ins = $needle + "`n  project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);"
-            $c = $c.Replace($needle, $ins)
-            Set-Content -Path $f -Value $c -NoNewline -Encoding utf8
-            Write-Host 'patched: Impeller disabled'
-          }
-          Select-String -Path $f -Pattern 'set_impeller_switch'
+          $url = 'https://raw.githubusercontent.com/${{ github.repository }}/master/patch-angle-dcomp.mjs'
+          & curl.exe -fsSL --retry 5 --retry-all-errors -o patch-angle-dcomp.mjs $url
+          if ($LASTEXITCODE -ne 0) { throw "could not download patch-angle-dcomp.mjs" }
+          Get-Item patch-angle-dcomp.mjs | Select-Object Name, Length
 
       - name: Resolve Flutter version
         id: ver
@@ -241,6 +234,22 @@ jobs:
           Write-Host "OK: all binaries native ARM64" -ForegroundColor Green
           "BUNDLE=$($bundle.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Patch ANGLE to use the DirectComposition present path
+        shell: pwsh
+        run: |
+          # The stock Flutter Windows embedder creates its EGL window surface without
+          # EGL_DIRECT_COMPOSITION_ANGLE, so ANGLE takes the CreateSwapChainForHwnd +
+          # DXGI_SWAP_EFFECT_SEQUENTIAL (blt-model) path. On the Adreno 740 WDDM driver
+          # that path presents frames the compositor never shows: PresentMon reports
+          # composed frames and GPU work, yet the window stays black. ANGLE's
+          # DirectComposition/flip-model path (CreateTargetForHwnd +
+          # CreateSwapChainForComposition) does render; it just is not selected.
+          # patch-angle-dcomp.mjs flips that one branch; it is idempotent and verifies.
+          $engine = Join-Path $env:BUNDLE 'flutter_windows.dll'
+          if (-not (Test-Path $engine)) { throw "flutter_windows.dll not found in bundle" }
+          node patch-angle-dcomp.mjs $engine
+          if ($LASTEXITCODE -ne 0) { throw "ANGLE DirectComposition patch failed" }
+
       - name: Package portable zip
         shell: pwsh
         run: |
@@ -260,6 +269,8 @@ jobs:
             real windows-11-arm runner from upstream source.
 
             - Flutter engine + Dart SDK: native ARM64 (GPU/hardware rendering via the ARM64 engine)
+            - ANGLE present path patched to DirectComposition/flip-model so the UI renders
+              on the Adreno 740 WDDM driver (stock blt-model swapchain presents black frames)
             - All bundled exe/dll verified as PE Machine 0xAA64
             - Portable: unzip and run pixez.exe
           files: pixez-windows-arm64-*.zip
