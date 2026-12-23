@@ -28,6 +28,10 @@ on:
         default: ""
         type: string
 
+concurrency:
+  group: build-windows-arm64-${{ inputs.tag }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -47,14 +51,14 @@ jobs:
           fetch-depth: 0
           path: src
 
-      - name: Fetch the ANGLE DirectComposition patch script
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $url = 'https://raw.githubusercontent.com/${{ github.repository }}/master/patch-angle-dcomp.mjs'
-          & curl.exe -fsSL --retry 5 --retry-all-errors -o patch-angle-dcomp.mjs $url
-          if ($LASTEXITCODE -ne 0) { throw "could not download patch-angle-dcomp.mjs" }
-          Get-Item patch-angle-dcomp.mjs | Select-Object Name, Length
+      - name: Checkout fork tooling (ANGLE patch script)
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository }}
+          ref: master
+          path: fork
+          sparse-checkout: patch-angle-dcomp.mjs
+          sparse-checkout-cone-mode: false
 
       - name: Resolve Flutter version
         id: ver
@@ -247,7 +251,9 @@ jobs:
           # patch-angle-dcomp.mjs flips that one branch; it is idempotent and verifies.
           $engine = Join-Path $env:BUNDLE 'flutter_windows.dll'
           if (-not (Test-Path $engine)) { throw "flutter_windows.dll not found in bundle" }
-          node patch-angle-dcomp.mjs $engine
+          $patch = Join-Path 'fork' 'patch-angle-dcomp.mjs'
+          if (-not (Test-Path $patch)) { throw "fork/patch-angle-dcomp.mjs not found (checkout fork tooling failed)" }
+          node $patch $engine
           if ($LASTEXITCODE -ne 0) { throw "ANGLE DirectComposition patch failed" }
 
       - name: Package portable zip
@@ -274,3 +280,5 @@ jobs:
             - All bundled exe/dll verified as PE Machine 0xAA64
             - Portable: unzip and run pixez.exe
           files: pixez-windows-arm64-*.zip
+          overwrite_files: true
+          fail_on_unmatched_files: true
