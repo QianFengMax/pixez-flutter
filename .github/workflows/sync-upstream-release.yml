@@ -1,15 +1,32 @@
 name: Sync upstream release -> ARM64 build
 
 # Checks Notsfsssf/pixez-flutter for the latest stable release and, if this
-# fork has no arm64-<tag> build yet, compiles one via build-windows-arm64.yml.
+# fork has no complete arm64-<tag> build yet, compiles one via build-windows-arm64.yml.
+# Manual use:
+#   gh workflow run sync-upstream-release.yml -f tag=0.9.115 -f force=true
+# (empty tag = latest upstream release; force=true rebuilds an existing release).
 on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag to build (empty = latest upstream release)"
+        required: false
+        type: string
+      force:
+        description: "Build even if arm64-<tag> already has its zip asset"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   actions: write
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -23,18 +40,26 @@ jobs:
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          tag=$(gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq '.tag_name')
-          echo "upstream latest: $tag"
+          tag="${INPUT_TAG#v}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq '.tag_name')
+            tag="${tag#v}"
+          fi
+          echo "upstream tag: $tag"
           if [ -z "$tag" ] || [ "$tag" = "null" ]; then
             echo "need=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          if gh release view "arm64-$tag" -R "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "arm64-$tag already exists, nothing to do"
+          asset="pixez-windows-arm64-${tag}.zip"
+          have_asset="$(gh release view "arm64-$tag" -R "${{ github.repository }}" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fx "$asset" || true)"
+          if [ "$INPUT_FORCE" != "true" ] && [ -n "$have_asset" ]; then
+            echo "arm64-$tag already has $asset, nothing to do"
             echo "need=false" >> "$GITHUB_OUTPUT"
           else
-            echo "need=true tag=$tag"
+            echo "need=true tag=$tag asset=$asset force=$INPUT_FORCE"
             echo "need=true" >> "$GITHUB_OUTPUT"
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
           fi
